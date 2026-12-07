@@ -38,7 +38,8 @@ powershell -ExecutionPolicy Bypass -STA -File .\Mrc-Guided.ps1
    missing ones in "Extra recording servers". Tick "Recording servers use a different account"
    if they need their own login. If something on this page fails, click **Open log**: it shows
    every address and account that was tried and the exact reason.
-2. **Check**: see every server (every cluster node) and whether it is encrypted now.
+2. **Check**: see every server (every cluster node) and whether it is encrypted now. With
+   certificate files in use, click **Check certificate files** to check every file now (see below).
 3. **Action**: click **Turn encryption ON** or **Turn encryption OFF**.
 4. **Result**: the final state of every server, and a saved report. If something failed:
    **Undo this run (roll back)**.
@@ -126,6 +127,14 @@ the root CA file (`.cer`) too: it is added to the trusted root store of every se
 certificate. The pre-flight check opens and checks every file before anything is changed and names
 each missing or wrong one. Smart Client computers need your root CA as well (for example by Group
 Policy), and your CA's revocation list must be reachable.
+
+To find a bad file before the maintenance window, click **Check certificate files** on the Check
+page. It runs the same check for every server that is not encrypted yet (also servers that cannot
+be reached now) and lists each problem with its reason (wrong password, wrong name, expired, no
+private key, not from your root CA, ...), then the good files with their end date; files that expire
+within 30 days are marked. **Copy** puts the list on the clipboard, for whoever issues the
+certificates. It only opens the files and changes nothing.
+
 - It writes a CSV and TXT report to `%TEMP%\MilestoneRecorderCertManager-runs\`. The TXT report has one
   block per server with the full status and error text; the CSV adds a `Step` and an `ExitCode` column.
 - `run-<start>-log.txt` in the same folder is written while the run works (every 3 seconds), so a run

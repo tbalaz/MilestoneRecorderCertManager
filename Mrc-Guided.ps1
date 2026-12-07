@@ -31,7 +31,10 @@
                     registered under (clustered: the cluster address; the same file goes on every node)
                     or with any name if its certificate carries that address,
                     plus an optional root CA file added to LocalMachine\Root on every server that gets one.
-        2 Check   - every computer: reachable or not, and its REAL encryption state.
+        2 Check   - every computer: reachable or not, and its REAL encryption state. With certificate
+                    files in use, 'Check certificate files' opens and checks every file for the servers
+                    that are not encrypted yet and lists each problem (wrong password, wrong name,
+                    expired, ...), so a new file can be got before the run. It changes nothing.
         3 Action  - 'Turn encryption ON' / 'Turn encryption OFF', with live progress per step and a
                     'Show details' technical log.
         4 Result  - the final real state of every computer and the path of the report file.
@@ -1624,7 +1627,7 @@ function Get-CertFileProblems { param([object[]]$Boxes,[string[]]$Roles=@())
             if($lack.Count){ $p.Add("$($what): $([IO.Path]::GetFileName($file)) does not carry $($lack -join ', '). Every $what node registers itself with the Management Server under its own name, and the API Gateway checks the certificate against that name. Add every node name to the certificate (Subject Alternative Name)."); continue }
             $miss = @(@($spec.Lookup) + @($spec.Also) | Where-Object { -not (Test-CertNameMatch $c.Names @($_)) } | Select-Object -Unique)
             if($miss.Count){ Write-Log "WARNING: $([IO.Path]::GetFileName($file)) ($what) does not carry $($miss -join ', '). It is used anyway; add these names to the certificate if clients or the other node(s) reach the $what by them." 'Err' }
-            $script:RoleCertMap[$k] = [pscustomobject]@{ File=$file; Tp=$c.Thumbprint; Name=$spec.Name; Pw=$fpw }
+            $script:RoleCertMap[$k] = [pscustomobject]@{ File=$file; Tp=$c.Thumbprint; Name=$spec.Name; Pw=$fpw; NotAfter=$c.NotAfter }
             Write-Log "[$what] certificate file $([IO.Path]::GetFileName($file)): $($c.Subject), valid until $($c.NotAfter.ToString('yyyy-MM-dd')) [$($c.Thumbprint)]" 'Good'
         } catch { $p.Add("$($what): $($_.Exception.Message)") }
     }
@@ -1651,12 +1654,42 @@ function Get-CertFileProblems { param([object[]]$Boxes,[string[]]$Roles=@())
             $c=Test-CertFile -Path $file -Password $fpw -Names $names -RootCa $root
             $carried=[string](Get-First -Items @($names | Where-Object { Test-CertNameMatch $c.Names @($_) }))
             if(-not $carried){ $carried=$fq }
-            $script:RecCertMap[([string]$b.Target).ToUpperInvariant()]=[pscustomobject]@{ File=$file; Tp=$c.Thumbprint; Name=$carried; Pw=$fpw }
+            $script:RecCertMap[([string]$b.Target).ToUpperInvariant()]=[pscustomobject]@{ File=$file; Tp=$c.Thumbprint; Name=$carried; Pw=$fpw; NotAfter=$c.NotAfter }
             if($carried -ne $fq){ Write-Log "[$($b.Name)] $([IO.Path]::GetFileName($file)) is for $carried$(if($own -contains $carried){', the name the recording server reports for itself'}); this computer reaches it as $fq." }
             Write-Log "[$($b.Name)] certificate file $([IO.Path]::GetFileName($file)): $($c.Subject), valid until $($c.NotAfter.ToString('yyyy-MM-dd')) [$($c.Thumbprint)]" 'Good'
         } catch { $p.Add("Recording server $($b.Name): $($_.Exception.Message)") }
     }
     $p.ToArray()
+}
+# 'Check certificate files' on step 2 (owner 2026-12-07: "can we add step check certs? so if cert is not valid i can
+# get a new one?"): the pre-flight file check above, run on its own before any run, for every server that is not
+# encrypted yet - reachable or not, every wave - so a bad file is known while there is time to get a new one. Opens
+# the files on THIS computer only; nothing on any server is read or changed. It never blocks: Turn ON checks again.
+function Get-CertFileReport { param([int]$SoonDays=30)
+    $all = @(@(Get-MsBoxes) + @(Get-EsBoxes) + @($script:RecBoxes))
+    $needs = @($all | Where-Object { $_.Encrypted -ne $true })
+    $roles = @(@('MS','ES') | Where-Object { $k = $_; @($needs | Where-Object { (Get-BoxKind $_) -eq $k }).Count })
+    $recs = @($needs | Where-Object { (Get-BoxKind $_) -eq 'REC' })
+    $prob = @(); if($roles.Count -or $recs.Count){ $prob = @(Get-CertFileProblems -Boxes $recs -Roles $roles) }
+    $now = Get-Date
+    $okLine = { param([string]$Who,$M)
+        $d = [int][math]::Floor(($M.NotAfter - $now).TotalDays)
+        "$($Who): $([IO.Path]::GetFileName($M.File)), valid until $($M.NotAfter.ToString('yyyy-MM-dd'))$(if($d -lt $SoonDays){" - expires in $d day(s), get a new one soon"})" }
+    $ok = @(@(foreach($k in $roles){ $m = $script:RoleCertMap[$k]; if($m){ & $okLine (Get-StageName $k) $m } }) +
+            @(foreach($b in $recs){ $m = $script:RecCertMap[([string]$b.Target).ToUpperInvariant()]; if($m){ & $okLine "Recording server $($b.Name)" $m } }))
+    $done = @($all | Where-Object { $_.Encrypted -eq $true } | ForEach-Object { [string]$_.Name } | Select-Object -Unique)
+    $t = [System.Collections.Generic.List[string]]::new()
+    $t.Add("Certificate files in $($script:CertFilesDir), checked $($now.ToString('yyyy-MM-dd HH:mm')) on $($env:COMPUTERNAME).")
+    $t.Add('Only the files were opened. Nothing was changed on any server.')
+    $t.Add('')
+    if(-not $roles.Count -and -not $recs.Count){ $t.Add('Every server is already encrypted: no certificate file is needed.') }
+    elseif(-not $prob.Count){ $t.Add("ALL $($ok.Count) FILE(S) ARE GOOD.") }
+    else {
+        $t.Add("PROBLEMS ($($prob.Count)) - get a new file, or fix the name or password, for each:")
+        foreach($x in $prob){ $t.Add("  - $x") } }
+    if($ok.Count){ $t.Add(''); $t.Add("GOOD ($($ok.Count)):"); foreach($x in $ok){ $t.Add("  - $x") } }
+    if($done.Count){ $t.Add(''); $t.Add("Already encrypted, no file needed ($($done.Count)): $($done -join ', ')") }
+    [pscustomobject]@{ Problems=$prob; Ok=$ok; Done=$done; Text=($t -join "`r`n") }
 }
 
 function Format-Err { param($ErrRec)
@@ -6628,6 +6661,7 @@ function Update-CaStatus {
 # 'Certificate files...' on the Connect page: prepared certificates (your own CA) instead of signing new ones.
 function Update-CertFilesStatus {
     if(-not (Test-Path variable:script:CertFilesStatus)){ return }
+    if(Test-Path variable:script:CertCheckBtn){ $script:CertCheckBtn.Visible=[bool]$script:CertFilesOn }
     if(-not $script:CertFilesOn){ $script:CertFilesStatus.Text='New certificates, signed by the signing CA above.'; $script:CertFilesStatus.ForeColor=[Drawing.Color]::Black; return }
     $n=@(Get-ChildItem -LiteralPath $script:CertFilesDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.p12','.pfx' }).Count
     $script:CertFilesStatus.Text="From $n file(s) in $($script:CertFilesDir)$(if($script:CertRootCa){', root CA ' + [IO.Path]::GetFileName($script:CertRootCa)}else{' (no root CA file)'})"
@@ -6651,7 +6685,7 @@ function Show-CertFilesDialog {
     & $lbl 'Root CA certificate to add to the trusted roots of every server that gets a file (optional, .cer / .crt) - for computers that do not trust your CA yet:' 252 36
     $script:RcRoot = & $box 290 545 $script:CertRootCa
     $script:RcRootBtn = & $btn 'Browse...' 567 287
-    & $lbl 'A clustered role uses ONE file on all its nodes. The Event Server file must carry the cluster address and every node name, the Management Server file the cluster address. Every file is opened and checked before anything is changed: the pre-flight check names any file that is missing or has a wrong password.' 326 56
+    & $lbl 'A clustered role uses ONE file on all its nodes. The Event Server file must carry the cluster address and every node name, the Management Server file the cluster address. To check every file early, click ''Check certificate files'' on step 2. Turn ON checks them again before it changes anything.' 326 56
     $ok = & $btn 'OK' 462 402; $cn = & $btn 'Cancel' 567 402; $cn.DialogResult='Cancel'; $dlg.CancelButton=$cn
     $sync={ foreach($c in @($script:RcFolder,$script:RcFolderBtn,$script:RcPw,$script:RcPwList,$script:RcPwListBtn,$script:RcRoot,$script:RcRootBtn)){ $c.Enabled=$script:RcUse.Checked } }
     & $sync; $script:RcUse.Add_CheckedChanged($sync)
@@ -6688,6 +6722,32 @@ function Show-CertFilesDialog {
         Update-CertFilesStatus; [void](Update-CaStatus)
     }
     $dlg.Dispose()
+}
+# 'Check certificate files' on step 2: Get-CertFileReport in a window the operator can read and copy.
+function Show-CertFileReport {
+    $r = $null; $err = ''
+    Set-Busy $true
+    try {
+        Write-Log 'CHECK CERTIFICATE FILES (opens the files on this computer, changes nothing)'
+        $r = Get-CertFileReport
+        foreach($x in @($r.Problems)){ Write-Log "CERTIFICATE FILE PROBLEM: $x" 'Err' }
+        Write-Log "Certificate files: $(@($r.Ok).Count) good, $(@($r.Problems).Count) with a problem." $(if(@($r.Problems).Count){ 'Err' } else { 'Good' })
+    } catch { $err = Get-FirstLine $_.Exception.Message; Write-Log "Certificate file check failed: $(Format-Err $_)" 'Err' }
+    finally { Set-Busy $false }
+    if(-not $r){ [Windows.Forms.MessageBox]::Show("The certificate files could not be checked:`r`n$err",'Certificate files - check result',0,'Error')|Out-Null; return }
+    $dlg=[Windows.Forms.Form]::new(); $dlg.Text='Certificate files - check result'; $dlg.Size=[Drawing.Size]::new(900,560); $dlg.StartPosition='CenterParent'; $dlg.MinimizeBox=$false
+    $tb=[Windows.Forms.TextBox]::new(); $tb.Multiline=$true; $tb.ReadOnly=$true; $tb.ScrollBars='Vertical'; $tb.WordWrap=$true; $tb.Dock='Fill'
+    $tb.Font=[Drawing.Font]::new('Consolas',10); $tb.BackColor=[Drawing.Color]::White; $tb.Text=$r.Text
+    $bar=[Windows.Forms.Panel]::new(); $bar.Dock='Bottom'; $bar.Height=48
+    $copy=[Windows.Forms.Button]::new(); $copy.Text='Copy'; $copy.Size=[Drawing.Size]::new(110,32); $copy.Location=[Drawing.Point]::new(12,8)
+    $close=[Windows.Forms.Button]::new(); $close.Text='Close'; $close.Size=[Drawing.Size]::new(110,32); $close.DialogResult='Cancel'
+    $copy.Add_Click({ try { [Windows.Forms.Clipboard]::SetText($tb.Text); $copy.Text='Copied' } catch { $copy.Text='Copy failed' } }.GetNewClosure())
+    $dlg.Controls.Add($tb); $dlg.Controls.Add($bar)   # Fill first, then Bottom (hard rule 6)
+    # Placed after docking, so the anchor measures from the real panel width.
+    $close.Location=[Drawing.Point]::new($bar.ClientSize.Width - 122, 8); $close.Anchor='Top,Right'
+    $bar.Controls.Add($copy); $bar.Controls.Add($close)
+    $dlg.CancelButton=$close; $dlg.Add_Shown({ $tb.SelectionStart=0; $tb.SelectionLength=0 }.GetNewClosure())
+    [void]$dlg.ShowDialog($script:Form); $dlg.Dispose()
 }
 # Adapted from the role GUIs' 'Create root CA' button (same duplicate-name guard, same New-RootCa).
 function New-SigningCaInteractive {
@@ -7057,7 +7117,9 @@ $script:CheckGrid.Add_CurrentCellDirtyStateChanged({ if($script:CheckGrid.IsCurr
 $script:CheckGrid.Add_CellValueChanged({ param($s,$e) Update-WaveFromCell $script:CheckGrid $e.RowIndex $e.ColumnIndex })
 $script:CheckGrid.Add_CellMouseUp({ param($s,$e) Switch-WaveCellOnClick $script:CheckGrid $e })
 $script:ClusterLabel=New-UiLabel '' 24 376 950 120; $script:ClusterLabel.TextAlign='TopLeft'; $script:ClusterLabel.Anchor='Bottom,Left,Right'; $p2.Controls.Add($script:ClusterLabel)
-$script:CheckSummary=New-UiLabel '' 24 500 720 30; $script:CheckSummary.Anchor='Bottom,Left'; $script:CheckSummary.Font=$script:UiBold; $p2.Controls.Add($script:CheckSummary)
+$script:CheckSummary=New-UiLabel '' 24 500 540 30; $script:CheckSummary.Anchor='Bottom,Left'; $script:CheckSummary.Font=$script:UiBold; $p2.Controls.Add($script:CheckSummary)
+# Shown only with 'Certificate files...' in use (Update-CertFilesStatus); its place stays free otherwise, nothing moves.
+$script:CertCheckBtn=New-UiButton 'Check certificate files' 574 498 210; $script:CertCheckBtn.Anchor='Bottom,Right'; $script:CertCheckBtn.Visible=[bool]$script:CertFilesOn; $p2.Controls.Add($script:CertCheckBtn); $script:CertCheckBtn.Add_Click({ Show-CertFileReport })
 $recheckBtn=New-UiButton 'Check again' 794 498 180; $recheckBtn.Anchor='Bottom,Right'; $p2.Controls.Add($recheckBtn); $recheckBtn.Add_Click({ Do-Recheck })
 $legend=New-UiLabel 'Green = encrypted.   Grey = not encrypted.   Red = unknown (cannot connect).' 24 540 950 30; $legend.Anchor='Bottom,Left'; $p2.Controls.Add($legend)
 
@@ -7119,7 +7181,7 @@ $script:Pages[1].AutoScrollMinSize=[Drawing.Size]::new(0,420); $script:Pages[2].
 $script:BackBtn.Add_Click({ if($script:Page -gt 1){ Show-Page ($script:Page - 1) } })
 $script:NextBtn.Add_Click({ switch($script:Page){ 1 { Do-Connect } 2 { Show-Page 3 } 3 { Show-Page 4 } default { $script:Form.Close() } } })
 
-$script:BusyCtrls=@($script:BackBtn,$script:NextBtn,$onBtn,$offBtn,$script:WaveBox,$recheckBtn,$findCaBtn,$createCaBtn,$script:CertFilesBtn,$script:RegBtn,$undoOldBtn,$script:FailoverChk,$script:EsSectionChk,$script:StreamChk)   # RollbackBtn: Update-RollbackButton decides
+$script:BusyCtrls=@($script:BackBtn,$script:NextBtn,$onBtn,$offBtn,$script:WaveBox,$recheckBtn,$script:CertCheckBtn,$findCaBtn,$createCaBtn,$script:CertFilesBtn,$script:RegBtn,$undoOldBtn,$script:FailoverChk,$script:EsSectionChk,$script:StreamChk)   # RollbackBtn: Update-RollbackButton decides
 
 # Closing the window in the middle of a change can leave cluster nodes paused or a role elsewhere.
 $script:Form.Add_FormClosing({
