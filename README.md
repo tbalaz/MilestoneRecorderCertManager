@@ -93,6 +93,22 @@ page (headless: `-NoStreamingMedia`) to leave that section as it is.
 - It stops at the first real failure and explains in plain language what failed, the current
   state of every server, and what to do next.
 
+## If the window does not respond
+
+While the guided script checks many servers (step 1 with hundreds of Recording Servers), its window does not
+respond, and **Open log** cannot be clicked. To see what it is doing, run `Get-MrcActivity.ps1` in a separate
+PowerShell started "as Administrator" on the same computer. It changes nothing; it prints, three times 20 seconds
+apart, the CPU time of every running `Mrc-*.ps1` and its network connections by port:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\Get-MrcActivity.ps1
+```
+
+- Port 5985, one connection whose address changes between samples: the Recording Servers are tried one by one.
+- Port 5985, many connections: the Recording Servers are read in parallel.
+- Only port 80 / 443 to the Management Server: the list of Recording Servers is read from the VMS.
+- No connections and the CPU does not rise: waiting for name lookups (DNS) or a timeout.
+
 ## Certificate files from your own CA
 
 Instead of a signing CA, every server can get a certificate prepared by your own CA. Put the
