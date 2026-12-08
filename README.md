@@ -151,6 +151,9 @@ private key, not from your root CA, ...), then the good files with their end dat
 within 30 days are marked. **Copy** puts the list on the clipboard, for whoever issues the
 certificates. It only opens the files and changes nothing.
 
+- With hundreds of Recording Servers, step 1 (Connect) and **Check again** reach all of them in parallel (64 at a
+  time) instead of one after another, and the window stays usable: it shows a count such as "Recording servers:
+  connected 120 of 430 (3 min)", and **Open log** works while it runs.
 - It writes a CSV and TXT report to `%TEMP%\MilestoneRecorderCertManager-runs\`. The TXT report has one
   block per server with the full status and error text; the CSV adds a `Step` and an `ExitCode` column.
 - `run-<start>-log.txt` in the same folder is written while the run works (every 3 seconds), so a run

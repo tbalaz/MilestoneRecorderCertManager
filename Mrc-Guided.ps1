@@ -2867,47 +2867,185 @@ function Split-DeadRecorders { param([object[]]$Boxes,[int]$TimeoutMs=3000,[int]
         Write-Log "$($dead.Count) of $($remote.Count) recording server(s) do not answer on port $Port (WinRM) within $([int]($TimeoutMs/1000)) s - skipped: $(@($n | Select-Object -First 10) -join ', ')$(if($n.Count -gt 10){" and $($n.Count - 10) more addresses"})" 'Err' }
     @{ Live=@(@($Boxes) | Where-Object { $dead -notcontains $_ }); Dead=$dead }
 }
+# Owner 2026-12-08 (client, 430 recording servers, step 1 over an hour): "i can't click on open log because you made
+# the script nonresponsive during execution". Long recorder loops keep the window alive: the count goes to the
+# label of the busy page ($script:ProgressCtl, set by Do-Connect / Do-Recheck; $null = none), the window handles its
+# clicks ('Open log' is never disabled), and a pass that takes over 10 s writes a log line every 25 items or 30 s.
+$script:ProgressCtl = $null
+function Test-UiLive { (-not $script:Headless) -and (Test-Path variable:script:Form) -and ($null -ne $script:Form) -and [bool]$script:Form.Visible }
+function New-UiProgress { param([string]$What,[string]$Verb,[int]$Total)
+    @{ What=$What; Verb=$Verb; Total=$Total; T0=(Get-Date); LogAt=(Get-Date); LogN=0 } }
+function Update-UiProgress { param([hashtable]$P,[int]$Done)
+    $now=Get-Date; $sec=($now - $P.T0).TotalSeconds
+    $txt="$($P.What): $($P.Verb) $Done of $($P.Total) ($([int][math]::Floor($sec / 60)) min)"
+    if($sec -ge 10 -and ((($Done - $P.LogN) -ge 25) -or (($now - $P.LogAt).TotalSeconds -ge 30))){ $P.LogN=$Done; $P.LogAt=$now; Write-Log $txt }
+    if(-not (Test-UiLive)){ return }
+    $c=$script:ProgressCtl; if($c){ try { $c.Text=$txt } catch {} }
+    [Windows.Forms.Application]::DoEvents() }
+# Invoke-Command over many computers, run as a job and polled, so the window stays alive. Returns Out = what the
+# computers sent back (PSComputerName set) and Errors = first error text per computer, read as the plain call's
+# -ErrorVariable gives them (Receive-Job hands over the same error records). Headless / no window: the plain call.
+function Invoke-FanOutUi { param([hashtable]$Params,[hashtable]$Progress)
+    $ev=$null; $p=$Params.Clone()
+    if(-not (Test-UiLive)){
+        $p.ErrorAction='SilentlyContinue'; $p.ErrorVariable='ev'
+        $out=@(Invoke-Command @p)
+    } else {
+        $p.AsJob=$true
+        $job=Invoke-Command @p
+        try {
+            $total=@($job.ChildJobs).Count
+            while($job.State -eq 'NotStarted' -or $job.State -eq 'Running'){
+                $done=@($job.ChildJobs | Where-Object { $_.State -ne 'NotStarted' -and $_.State -ne 'Running' }).Count
+                if($Progress){ Update-UiProgress $Progress $done } else { [Windows.Forms.Application]::DoEvents() }
+                Start-Sleep -Milliseconds 200 }
+            if($Progress){ Update-UiProgress $Progress $total }
+            $out=@(Receive-Job -Job $job -ErrorAction SilentlyContinue -ErrorVariable ev)
+        } finally { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
+    }
+    $errs=@{}; $full=@{}
+    foreach($e in @($ev)){
+        $k=$null
+        try { if($e.TargetObject -is [string]){ $k=[string]$e.TargetObject } } catch {}
+        if(-not $k){ try { $k=[string]$e.OriginInfo.PSComputerName } catch {} }
+        if($k -and -not $errs.ContainsKey($k)){ $errs[$k]=Get-FirstLine $e.Exception.Message; $full[$k]=[string]$e.Exception.Message }
+    }
+    [pscustomobject]@{ Out=$out; Errors=$errs; ErrorsFull=$full } }
+# Owner 2026-12-08 (430 recorders): this computer's own addresses, read once per pass (Test-LocalTargetFast).
+function Get-MyIpSet { $s=@{}; try { foreach($ip in @([System.Net.Dns]::GetHostAddresses([System.Net.Dns]::GetHostName()))){ $s[$ip.IPAddressToString]=$true } } catch {}; $s }
+# Test-LocalTargetPf with this computer's addresses given ($Mine, Get-MyIpSet): no DNS call at all for a name that
+# Invoke-DnsPrefetch looked up. A name not looked up goes to Test-LocalTarget, as in Test-LocalTargetPf.
+function Test-LocalTargetFast { param([string]$Target,[hashtable]$Mine)
+    $t=([string]$Target).Trim().ToLowerInvariant()
+    if(-not $t -or -not (Test-Path variable:script:DnsPrefetch) -or -not $script:DnsPrefetch.ContainsKey($t)){ return (Test-LocalTarget $Target) }
+    if($t -in @('localhost','127.0.0.1','::1')){ return $true }
+    $cn=$env:COMPUTERNAME.ToLowerInvariant()
+    if($t -eq $cn -or $t.Split('.')[0] -eq $cn){ return $true }
+    foreach($ip in @($script:DnsPrefetch[$t].V4)){ if($Mine.ContainsKey($ip)){ return $true } }
+    $false }
+# Split-DeadRecorders (shared with Mrc-Doctor.ps1, verbatim there) with Test-LocalTargetFast: same result, same log line.
+function Split-DeadRecordersPf { param([object[]]$Boxes,[hashtable]$Mine,[int]$TimeoutMs=3000,[int]$Port=5985)
+    $remote=@(@($Boxes) | Where-Object { $_ -and -not (Test-LocalTargetFast $_.Addr $Mine) })
+    if(-not $remote.Count){ return @{ Live=@($Boxes); Dead=@() } }
+    $open=Test-TcpPortMany -Hosts @($remote | ForEach-Object { [string]$_.Addr }) -Port $Port -TimeoutMs $TimeoutMs
+    $dead=@($remote | Where-Object { -not $open[[string]$_.Addr] })
+    if($dead.Count){ $n=@($dead | Group-Object { [string]$_.Addr } | ForEach-Object { if($_.Count -gt 1){ "$($_.Name) ($($_.Count) recording servers)" } else { $_.Name } })
+        Write-Log "$($dead.Count) of $($remote.Count) recording server(s) do not answer on port $Port (WinRM) within $([int]($TimeoutMs/1000)) s - skipped: $(@($n | Select-Object -First 10) -join ', ')$(if($n.Count -gt 10){" and $($n.Count - 10) more addresses"})" 'Err' }
+    @{ Live=@(@($Boxes) | Where-Object { $dead -notcontains $_ }); Dead=$dead }
+}
+# Owner 2026-12-08 (430 recorders, step 1 over an hour): Get-ConnAddr for many recorders in ONE parallel round trip
+# instead of one after another. Per address the same outcome as Get-ConnAddr: this computer -> its own name; cached ->
+# as cached; failed in the last 60 s -> that error again; a working name -> $script:ConnCache; a Kerberos or
+# local-logon refusal -> the IP fallback (Find-IpConnection, only those, one by one); any other error ->
+# $script:ConnFailed. Returns Conn = @{ <Addr> = address to connect to } and Err = @{ <Addr> = full error text }.
+function Resolve-RecConnMany { param([object[]]$Boxes,[hashtable]$Mine)
+    if(-not (Test-Path variable:script:ConnFailed)){ $script:ConnFailed=@{} }
+    if($null -eq $Mine){ $Mine=Get-MyIpSet }
+    $conn=@{}; $err=@{}; $seen=@{}; $todo=[System.Collections.Generic.List[object]]::new()
+    foreach($b in @($Boxes)){
+        $a=[string]$b.Addr
+        if($seen.ContainsKey($a)){ continue }; $seen[$a]=$true
+        $k=$a.Trim().ToLowerInvariant()
+        if(Test-LocalTargetFast $a $Mine){ $conn[$a]=$a; continue }
+        if($script:ConnCache.ContainsKey($k)){ $conn[$a]=[string]$script:ConnCache[$k]; continue }
+        if($script:ConnFailed.ContainsKey($k) -and ((Get-Date)-$script:ConnFailed[$k].At).TotalSeconds -lt 60){ $err[$a]=[string]$script:ConnFailed[$k].Msg; continue }
+        $todo.Add($b)
+    }
+    # One round trip per account (the recording servers normally share one).
+    $groups=[System.Collections.Generic.List[object]]::new()
+    foreach($b in $todo){
+        $g=$null; foreach($x in $groups){ if([object]::ReferenceEquals($x.Cred,$b.Cred)){ $g=$x; break } }
+        if(-not $g){ $g=@{ Cred=$b.Cred; Boxes=[System.Collections.Generic.List[object]]::new() }; $groups.Add($g) }
+        $g.Boxes.Add($b) }
+    $retry=[System.Collections.Generic.List[object]]::new()
+    foreach($g in $groups){
+        $p=@{ ComputerName=@($g.Boxes | ForEach-Object { [string]$_.Addr }); ScriptBlock={ 1 }; SessionOption=$script:SessOpt; ThrottleLimit=64 }
+        if($g.Cred){ $p.Credential=$g.Cred }
+        $fo=Invoke-FanOutUi $p (New-UiProgress 'Recording servers' 'connected' $g.Boxes.Count)
+        $ok=@{}; foreach($o in @($fo.Out)){ $ok[[string]$o.PSComputerName]=$true }
+        foreach($b in $g.Boxes){
+            $a=[string]$b.Addr; $k=$a.Trim().ToLowerInvariant()
+            if($ok.ContainsKey($a)){ $script:ConnCache[$k]=$a; $conn[$a]=$a; continue }
+            $m=if($fo.ErrorsFull.ContainsKey($a)){ [string]$fo.ErrorsFull[$a] } else { "no answer from $a" }
+            if((Test-KerberosError $m) -or (Test-LocalLogonRefusal $m $b.Cred $a)){ $retry.Add(@{ Box=$b; Msg=$m }); continue }
+            $script:ConnFailed[$k]=@{ At=Get-Date; Msg=$m }; $err[$a]=$m
+        }
+    }
+    # Kerberos refused the name (or a local account was refused on it): the IP fallback, one by one, only these.
+    $pg=New-UiProgress 'Recording servers' 'connected by IP address' $retry.Count; $i=0
+    foreach($r in $retry){
+        $b=$r.Box; $a=[string]$b.Addr; $ip=$null; $m=[string]$r.Msg
+        try { $ip=Find-IpConnection $a $b.Cred (Get-FirstLine $m) -SameName:(Test-LocalCred $b.Cred $a) } catch { $m=$_.Exception.Message }
+        if($ip){ $conn[$a]=[string]$ip } else { $err[$a]=$m }
+        $i++; Update-UiProgress $pg $i
+    }
+    [pscustomobject]@{ Conn=$conn; Err=$err } }
+# Invoke-RecorderFanOut (shared with Mrc-Doctor.ps1, kept verbatim there) for the wizard: the same result, with the
+# window alive and the count shown while it runs.
+function Invoke-RecFanOutUi { param([object[]]$Boxes,[scriptblock]$Sb,[object[]]$ArgumentList=@(),[string]$Verb='read')
+    $res = @{}
+    # 2026-12-08: names looked up once for the pass, the connection test in one go (Resolve-RecConnMany).
+    Invoke-DnsPrefetch -Names @(@($Boxes) | ForEach-Object { [string]$_.Addr })
+    try {
+        $mine = Get-MyIpSet
+        $live = @((Split-DeadRecordersPf $Boxes $mine).Live)
+        $connOf = (Resolve-RecConnMany $live $mine).Conn
+        $addrs = @(@($Boxes) | ForEach-Object { $connOf[[string]$_.Addr] } | Where-Object { $_ } | Select-Object -Unique)
+        if(-not $addrs.Count){ return $res }
+        $p = @{ ComputerName=$addrs; ScriptBlock=$Sb; SessionOption=$script:SessOpt; ThrottleLimit=32 }
+        if(@($ArgumentList).Count){ $p.ArgumentList = @($ArgumentList) }
+        $c = Get-First -Items @(@($Boxes) | ForEach-Object { $_.Cred } | Where-Object { $_ })
+        if($c){ $p.Credential = $c }
+        $byAddr = @{}
+        foreach($o in @((Invoke-FanOutUi $p (New-UiProgress 'Recording servers' $Verb $addrs.Count)).Out)){ $byAddr[[string]$o.PSComputerName] = $o }
+        foreach($b in @($Boxes)){
+            $conn = $connOf[[string]$b.Addr]
+            if($conn -and $byAddr.ContainsKey($conn)){ $res[[string]$b.Addr] = $byAddr[$conn] }
+        }
+    } finally { Clear-DnsPrefetch }
+    $res }
 function Update-RecorderStates { param([object[]]$Boxes)
+    # 2026-12-08 (430 recorders): every recorder name looked up once for the pass (it was three times), this
+    # computer's addresses read once, the connection test in one go (Resolve-RecConnMany).
+    Invoke-DnsPrefetch -Names @(@($Boxes) | ForEach-Object { [string]$_.Addr })
+    try {
+    $mine=Get-MyIpSet
     $remote=@()
     foreach($b in @($Boxes)){
-        if(Test-LocalTarget $b.Addr){
+        if(Test-LocalTargetFast $b.Addr $mine){
             try { Set-RecBoxState $b (& $script:RecorderStateSb) } catch { $b.Reachable=$true; $b.Encrypted=$null; $b.Detail="netsh failed: $(Get-FirstLine $_.Exception.Message)" }
         } else { $remote+=$b }
     }
     if(-not $remote.Count){ return }
-    $sp=Split-DeadRecorders $remote
+    $sp=Split-DeadRecordersPf $remote $mine
     foreach($b in @($sp.Dead)){ $b.Reachable=$false; $b.Encrypted=$null; $b.Detail='cannot connect: nothing answers on port 5985 (WinRM) within 3 s' }
     $remote=@($sp.Live)
     if(-not $remote.Count){ return }
     # W14: resolve each box's connection address first (Kerberos-to-IP fallback) - same host path every
     # other recorder connection goes through, so a workgroup recorder addressed by name is not silently
     # reported Unknown just because Kerberos refused the bare name.
-    $connOf=@{}
+    $rc=Resolve-RecConnMany $remote $mine
+    $connOf=$rc.Conn
     foreach($b in $remote){
-        try { $connOf[[string]$b.Addr] = Get-ConnAddr $b.Addr $b.Cred }
-        catch { $b.Reachable=$false; $b.Encrypted=$null; $b.Detail="cannot connect: $(Get-FirstLine $_.Exception.Message)" }
+        if($connOf.ContainsKey([string]$b.Addr)){ continue }
+        $m=if($rc.Err.ContainsKey([string]$b.Addr)){ [string]$rc.Err[[string]$b.Addr] } else { "no answer from $($b.Addr)" }
+        $b.Reachable=$false; $b.Encrypted=$null; $b.Detail="cannot connect: $(Get-FirstLine $m)"
     }
     $stillRemote=@($remote | Where-Object { $connOf.ContainsKey([string]$_.Addr) })
     if(-not $stillRemote.Count){ return }
     # One fan-out Invoke-Command for all recorders (WinRM runs them in parallel), by RESOLVED address.
     $addrs=@($stillRemote | ForEach-Object { $connOf[[string]$_.Addr] } | Select-Object -Unique)
-    $ev=$null
-    $p=@{ ComputerName=$addrs; ScriptBlock=$script:RecorderStateSb; SessionOption=$script:SessOpt; ThrottleLimit=32; ErrorAction='SilentlyContinue'; ErrorVariable='ev' }
+    $p=@{ ComputerName=$addrs; ScriptBlock=$script:RecorderStateSb; SessionOption=$script:SessOpt; ThrottleLimit=32 }
     if($stillRemote[0].Cred){ $p.Credential=$stillRemote[0].Cred }
-    $out=@(Invoke-Command @p)
-    $res=@{}; foreach($o in $out){ $res[[string]$o.PSComputerName]=$o }
-    $errs=@{}
-    foreach($e in @($ev)){
-        $k=$null
-        try { if($e.TargetObject -is [string]){ $k=[string]$e.TargetObject } } catch {}
-        if(-not $k){ try { $k=[string]$e.OriginInfo.PSComputerName } catch {} }
-        if($k -and -not $errs.ContainsKey($k)){ $errs[$k]=Get-FirstLine $e.Exception.Message }
-    }
+    $fo=Invoke-FanOutUi $p (New-UiProgress 'Recording servers' 'state read' $addrs.Count)
+    $res=@{}; foreach($o in @($fo.Out)){ $res[[string]$o.PSComputerName]=$o }
+    $errs=$fo.Errors
     foreach($b in $stillRemote){
         $conn=$connOf[[string]$b.Addr]
         if($res.ContainsKey($conn)){ Set-RecBoxState $b $res[$conn] }
         else { $b.Reachable=$false; $b.Encrypted=$null; $b.Detail="cannot connect: $(if($errs.ContainsKey($conn)){$errs[$conn]}else{'no answer'})" }
     }
+    } finally { Clear-DnsPrefetch }
 }
 # MS state from one $script:BindingsSb result: encrypted iff port 9000 is bound (9001 is a Recording Server
 # on the same computer: it stays bound after an MS OFF and must not read as 'encrypted'). Half = the bindings and
@@ -4533,7 +4671,7 @@ function Get-RegistrationMismatches { param([object[]]$Boxes)
     }
     if($recs.Count){
         $res = @{}
-        try { $res = Invoke-RecorderFanOut $recs $script:RegAddrSb @($false) } catch { Write-Log "Recording servers: registration addresses not read: $(Get-FirstLine $_.Exception.Message)" }
+        try { $res = Invoke-RecFanOutUi $recs $script:RegAddrSb @($false) 'registration read' } catch { Write-Log "Recording servers: registration addresses not read: $(Get-FirstLine $_.Exception.Message)" }
         foreach($b in $recs){ if($res.ContainsKey([string]$b.Addr)){ $f = Get-RegFinding $b $res[[string]$b.Addr] $th $tu; if($f){ [void]$out.Add($f) } } }
     }
     foreach($f in $out){ Write-Log "REGISTRATION: $(Get-RegFindingText $f) (read from $($f.Source))" 'Err' }
@@ -6781,6 +6919,7 @@ function Do-Connect {
     Set-Busy $true
     try {
         $script:ConnectStatus.Text='Looking for the recording servers and checking every computer. Please wait...'; [Windows.Forms.Application]::DoEvents()
+        $script:ProgressCtl=$script:ConnectStatus   # the recorder loops show their count here (Update-UiProgress)
         $err = Initialize-Targets -ManualList $script:ManualRecBox.Text -Discover $true
         if($err -and -not $script:ManualRecBox.Text.Trim()){
             $lp = Save-UiLog
@@ -6797,19 +6936,21 @@ function Do-Connect {
         Write-Log "Check failed: $(Format-Err $_)" 'Err'
         $lp = Save-UiLog
         [Windows.Forms.MessageBox]::Show("Could not check the computers:`r`n$(Get-FirstLine $_.Exception.Message)$(if($lp){"`r`n`r`nFull details: click 'Open log' on this page ($lp)."})",'Error',0,'Error')|Out-Null
-    } finally { $script:ConnectStatus.Text=''; Set-Busy $false; Show-Page $script:Page }
+    } finally { $script:ProgressCtl=$null; $script:ConnectStatus.Text=''; Set-Busy $false; Show-Page $script:Page }
 }
 function Do-Recheck {
     Set-Busy $true
+    $before=$script:CheckSummary.Text
     try {
         # Cluster membership and owners can change between checks: detect again (states are re-read anyway).
         Initialize-MsCluster; Initialize-EsCluster
-        $all=@(Get-AllBoxes); Update-BoxStates $all; Show-StateGrid $script:CheckGrid $all; $script:CheckSummary.Text=Get-StateSummary $all; Write-StateLog 'CURRENT STATE' $all
+        $script:ProgressCtl=$script:CheckSummary   # the recorder loops show their count here (Update-UiProgress)
+        $all=@(Get-AllBoxes); Update-BoxStates $all; Show-StateGrid $script:CheckGrid $all; $script:CheckSummary.Text=Get-StateSummary $all; $before=$script:CheckSummary.Text; Write-StateLog 'CURRENT STATE' $all
         $script:LastRegFindings = @(Get-RegistrationMismatches $all)
         Update-ClusterUi
     }
     catch { Write-Log "Check failed: $(Format-Err $_)" 'Err' }
-    finally { Set-Busy $false; Show-Page $script:Page }
+    finally { $script:ProgressCtl=$null; $script:CheckSummary.Text=$before; Set-Busy $false; Show-Page $script:Page }
 }
 function Update-ClusterUi {
     $any = [bool]($script:MsCluster -or $script:EsCluster)
