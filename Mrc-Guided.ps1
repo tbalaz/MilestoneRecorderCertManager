@@ -2311,6 +2311,7 @@ function Get-RecorderConnName { param([string]$HostName,[string]$DomainSuffix)
 }
 function Get-VmsRecorderList { param([string]$Domain,[pscredential]$VmsCred,[string]$MsAddrText)
     if(-not (Get-Module -ListAvailable MilestonePSTools)){ throw 'MilestonePSTools is not installed on this computer, so the recording servers cannot be found automatically. Type them in the "Extra recording servers" box (headless: -RecTargets), or install MilestonePSTools.' }
+    Set-UiPhase 'loading MilestonePSTools' -MayFreeze
     Import-Module MilestonePSTools -ErrorAction Stop
     $typedAddr = ([string]$MsAddrText).Trim(); if($typedAddr -match '<[^>]+>'){ $typedAddr = '' }
     $rawHost = if($typedAddr){ try { ([uri]$typedAddr).Host } catch { $typedAddr } } else { '' }
@@ -2336,6 +2337,7 @@ function Get-VmsRecorderList { param([string]$Domain,[pscredential]$VmsCred,[str
     foreach($h in $hosts){ & $addc "https://$h" }
     foreach($h in $hosts){ & $addc "http://$h" }
     Write-Log "Logging in to the VMS to find the recording servers (addresses: $($cands -join ', '))..."
+    Set-UiPhase 'logging in to the VMS' -MayFreeze
     $vl = Connect-VmsAny -Urls $cands.ToArray() -Cred $VmsCred -AllowCurrentUser -Purpose 'recorder discovery'
     if(-not $vl.Ok){
         $why = (@($vl.Reasons) | Select-Object -First 8) -join "`r`n  "
@@ -2351,6 +2353,7 @@ function Get-VmsRecorderList { param([string]$Domain,[pscredential]$VmsCred,[str
     & $addMs $env:COMPUTERNAME
     $found=[System.Collections.Generic.List[object]]::new()
     $seenFqdn=@{}
+    Set-UiPhase 'reading the list of recording servers from the VMS' -MayFreeze
     $recList = @(Get-VmsRecordingServer | Sort-Object Name)
     # Owner 2026-11-09 (400 recording servers took hours): every name lookup of the loop below is done first, all at once.
     Clear-DnsPrefetch
@@ -2364,6 +2367,7 @@ function Get-VmsRecorderList { param([string]$Domain,[pscredential]$VmsCred,[str
     }
     if($pfNames.Count){
         $pfT0 = Get-Date
+        Set-UiPhase "looking up the names of $($recList.Count) recording servers" -MayFreeze
         Invoke-DnsPrefetch -Names $pfNames.ToArray()
         # the full names DNS gave for the short names: Get-RecorderConnName checks that they resolve
         Invoke-DnsPrefetch -Names @($pfNames | ForEach-Object { $pk=([string]$_).ToLowerInvariant(); if($script:DnsPrefetch.ContainsKey($pk)){ [string]$script:DnsPrefetch[$pk].Host } } | Where-Object { $_ -match '\.' })
@@ -2882,6 +2886,22 @@ function Update-UiProgress { param([hashtable]$P,[int]$Done)
     if(-not (Test-UiLive)){ return }
     $c=$script:ProgressCtl; if($c){ try { $c.Text=$txt } catch {} }
     [Windows.Forms.Application]::DoEvents() }
+# Owner 2026-12-09 (430 recorders: "Status line shows my ass"): a text per phase of step 1 on the busy page's label
+# ($script:ProgressCtl) and the time each phase took in the log. Acts only while $script:PhaseLogOn is $true (Do-Connect,
+# Do-Recheck, the headless status check); every other run calls it for nothing. -MayFreeze: this part runs on the
+# window's thread (the MilestonePSTools login lives in this runspace), so the window may not respond meanwhile.
+# Set-UiPhase '' closes the last phase (logs its time). Mrc-Doctor.ps1 carries Get-VmsRecorderList / Initialize-Targets
+# verbatim and defines Set-UiPhase as a no-op.
+$script:PhaseLogOn = $false; $script:PhaseName = ''; $script:PhaseAt = $null
+function Set-UiPhase { param([string]$Text,[switch]$MayFreeze)
+    if(-not (Test-Path variable:script:PhaseLogOn) -or -not $script:PhaseLogOn){ return }
+    if($script:PhaseName -and $null -ne $script:PhaseAt){ Write-Log ("Step 1 timing: {0} took {1} s" -f $script:PhaseName, [int][math]::Round(((Get-Date) - $script:PhaseAt).TotalSeconds)) }
+    $script:PhaseName = $Text; $script:PhaseAt = Get-Date
+    if(-not $Text){ return }
+    if(-not (Test-UiLive)){ return }
+    $c = $script:ProgressCtl
+    if($c){ try { $c.Text = "Now: $Text.$(if($MayFreeze){' The window does not respond until this part is done.'})" } catch {} }
+    [Windows.Forms.Application]::DoEvents() }
 # Invoke-Command over many computers, run as a job and polled, so the window stays alive. Returns Out = what the
 # computers sent back (PSComputerName set) and Errors = first error text per computer, read as the plain call's
 # -ErrorVariable gives them (Receive-Job hands over the same error records). Headless / no window: the plain call.
@@ -3004,9 +3024,48 @@ function Invoke-RecFanOutUi { param([object[]]$Boxes,[scriptblock]$Sb,[object[]]
         }
     } finally { Clear-DnsPrefetch }
     $res }
+# Owner 2026-12-09 (430 recorders): ONE WinRM call per recording server for step 1. Items = @{ Box; Call } (Call = the
+# address to connect to). Per account (the recorders normally share one) one Invoke-FanOutUi of $script:RecCheckSb.
+# Returns Res = @{ <Call> = the flat result object } and Err = @{ <Call> = full error text }.
+function Invoke-RecCheckCalls { param([object[]]$Items)
+    $res=@{}; $err=@{}
+    $groups=[System.Collections.Generic.List[object]]::new()
+    foreach($it in @($Items)){
+        $g=$null; foreach($x in $groups){ if([object]::ReferenceEquals($x.Cred,$it.Box.Cred)){ $g=$x; break } }
+        if(-not $g){ $g=@{ Cred=$it.Box.Cred; Calls=[System.Collections.Generic.List[string]]::new() }; $groups.Add($g) }
+        if(-not $g.Calls.Contains([string]$it.Call)){ $g.Calls.Add([string]$it.Call) }
+    }
+    foreach($g in $groups){
+        $p=@{ ComputerName=$g.Calls.ToArray(); ScriptBlock=$script:RecCheckSb; ArgumentList=@($script:RecorderStateSb.ToString(),$script:RegAddrSb.ToString()); SessionOption=$script:SessOpt; ThrottleLimit=64 }
+        if($g.Cred){ $p.Credential=$g.Cred }
+        $fo=Invoke-FanOutUi $p (New-UiProgress 'Recording servers' 'checked' $g.Calls.Count)
+        foreach($o in @($fo.Out)){ $res[[string]$o.PSComputerName]=$o }
+        foreach($k in @($fo.ErrorsFull.Keys)){ $err[[string]$k]=[string]$fo.ErrorsFull[$k] }
+    }
+    @{ Res=$res; Err=$err } }
+# One recorder answered $script:RecCheckSb: its state (as Set-RecBoxState reads it, or "state unknown" when the state
+# part threw) and the registration address it read (RegRead, $null when that part threw), stamped with the pass
+# (RegPass) so Get-RegistrationMismatches does not call the recorder a second time.
+function Set-RecCheckResult { param($Box,$R)
+    $se = if($R.PSObject.Properties['StateErr']){ [string]$R.StateErr } else { '' }
+    if($se){ $Box.Reachable=$true; $Box.Encrypted=$null; $Box.Detail="state unknown: $(Get-FirstLine $se)" }
+    else { Set-RecBoxState $Box $R }
+    $re = if($R.PSObject.Properties['RegErr']){ [string]$R.RegErr } else { '' }
+    $reg = $null
+    if($re){ Write-Log "[$($Box.Name)] registration address not read: $(Get-FirstLine $re)" }
+    elseif($R.PSObject.Properties['RegAddress']){
+        $reg = [pscustomobject]@{ Computer=[string]$R.RegComputer; Fqdn=[string]$R.RegFqdn; HasMs=[bool]$R.RegHasMs; Address=[string]$R.RegAddress; Source=[string]$R.RegSource; EsAddress=[string]$R.RegEsAddress }
+    }
+    $Box | Add-Member -NotePropertyName RegRead -NotePropertyValue $reg -Force
+    $Box | Add-Member -NotePropertyName RegPass -NotePropertyValue $script:RecPass -Force
+}
+$script:RecPass = 0
 function Update-RecorderStates { param([object[]]$Boxes)
+    if(-not (Test-Path variable:script:RecPass)){ $script:RecPass=0 }
+    $script:RecPass++
     # 2026-12-08 (430 recorders): every recorder name looked up once for the pass (it was three times), this
-    # computer's addresses read once, the connection test in one go (Resolve-RecConnMany).
+    # computer's addresses read once. 2026-12-09: ONE WinRM call per live recorder ($script:RecCheckSb: state + registration
+    # address); it was three logins (connection test, state, registration address).
     Invoke-DnsPrefetch -Names @(@($Boxes) | ForEach-Object { [string]$_.Addr })
     try {
     $mine=Get-MyIpSet
@@ -3021,29 +3080,51 @@ function Update-RecorderStates { param([object[]]$Boxes)
     foreach($b in @($sp.Dead)){ $b.Reachable=$false; $b.Encrypted=$null; $b.Detail='cannot connect: nothing answers on port 5985 (WinRM) within 3 s' }
     $remote=@($sp.Live)
     if(-not $remote.Count){ return }
-    # W14: resolve each box's connection address first (Kerberos-to-IP fallback) - same host path every
-    # other recorder connection goes through, so a workgroup recorder addressed by name is not silently
-    # reported Unknown just because Kerberos refused the bare name.
-    $rc=Resolve-RecConnMany $remote $mine
-    $connOf=$rc.Conn
+    # Address per recorder, as Get-ConnAddr: cached -> that address; failed within 60 s -> that error, no call; else its own name.
+    if(-not (Test-Path variable:script:ConnFailed)){ $script:ConnFailed=@{} }
+    $items=[System.Collections.Generic.List[object]]::new(); $viaCache=@{}
     foreach($b in $remote){
-        if($connOf.ContainsKey([string]$b.Addr)){ continue }
-        $m=if($rc.Err.ContainsKey([string]$b.Addr)){ [string]$rc.Err[[string]$b.Addr] } else { "no answer from $($b.Addr)" }
-        $b.Reachable=$false; $b.Encrypted=$null; $b.Detail="cannot connect: $(Get-FirstLine $m)"
+        $a=[string]$b.Addr; $k=$a.Trim().ToLowerInvariant()
+        if($script:ConnCache.ContainsKey($k)){ $viaCache[$a]=$true; $items.Add(@{ Box=$b; Call=[string]$script:ConnCache[$k] }); continue }
+        if($script:ConnFailed.ContainsKey($k) -and ((Get-Date)-$script:ConnFailed[$k].At).TotalSeconds -lt 60){ $b.Reachable=$false; $b.Encrypted=$null; $b.Detail="cannot connect: $(Get-FirstLine ([string]$script:ConnFailed[$k].Msg))"; continue }
+        $items.Add(@{ Box=$b; Call=$a })
     }
-    $stillRemote=@($remote | Where-Object { $connOf.ContainsKey([string]$_.Addr) })
-    if(-not $stillRemote.Count){ return }
-    # One fan-out Invoke-Command for all recorders (WinRM runs them in parallel), by RESOLVED address.
-    $addrs=@($stillRemote | ForEach-Object { $connOf[[string]$_.Addr] } | Select-Object -Unique)
-    $p=@{ ComputerName=$addrs; ScriptBlock=$script:RecorderStateSb; SessionOption=$script:SessOpt; ThrottleLimit=32 }
-    if($stillRemote[0].Cred){ $p.Credential=$stillRemote[0].Cred }
-    $fo=Invoke-FanOutUi $p (New-UiProgress 'Recording servers' 'state read' $addrs.Count)
-    $res=@{}; foreach($o in @($fo.Out)){ $res[[string]$o.PSComputerName]=$o }
-    $errs=$fo.Errors
-    foreach($b in $stillRemote){
-        $conn=$connOf[[string]$b.Addr]
-        if($res.ContainsKey($conn)){ Set-RecBoxState $b $res[$conn] }
-        else { $b.Reachable=$false; $b.Encrypted=$null; $b.Detail="cannot connect: $(if($errs.ContainsKey($conn)){$errs[$conn]}else{'no answer'})" }
+    $retry=[System.Collections.Generic.List[object]]::new()
+    if($items.Count){
+        $r1=Invoke-RecCheckCalls $items.ToArray()
+        foreach($it in $items){
+            $b=$it.Box; $a=[string]$b.Addr; $c=[string]$it.Call; $k=$a.Trim().ToLowerInvariant()
+            if($r1.Res.ContainsKey($c)){ if(-not $viaCache.ContainsKey($a)){ $script:ConnCache[$k]=$c }; Set-RecCheckResult $b $r1.Res[$c]; continue }
+            if($viaCache.ContainsKey($a)){ $b.Reachable=$false; $b.Encrypted=$null; $b.Detail="cannot connect: $(if($r1.Err.ContainsKey($c)){ Get-FirstLine $r1.Err[$c] }else{'no answer'})"; continue }
+            $m=if($r1.Err.ContainsKey($c)){ [string]$r1.Err[$c] } else { "no answer from $c" }
+            # Kerberos refused the name (or a local account was refused on it): the IP fallback, below.
+            if((Test-KerberosError $m) -or (Test-LocalLogonRefusal $m $b.Cred $a)){ $retry.Add(@{ Box=$b; Msg=$m }); continue }
+            $script:ConnFailed[$k]=@{ At=Get-Date; Msg=$m }; $b.Reachable=$false; $b.Encrypted=$null; $b.Detail="cannot connect: $(Get-FirstLine $m)"
+        }
+    }
+    if($retry.Count){
+        # The IP fallback one by one, only for these; then ONE more call round over the addresses found.
+        $pg=New-UiProgress 'Recording servers' 'connected by IP address' $retry.Count; $i=0
+        $ipOf=@{}; $items2=[System.Collections.Generic.List[object]]::new()
+        foreach($r in $retry){
+            $b=$r.Box; $a=[string]$b.Addr; $m=[string]$r.Msg
+            if(-not $ipOf.ContainsKey($a)){
+                $ip=$null
+                try { $ip=Find-IpConnection $a $b.Cred (Get-FirstLine $m) -SameName:(Test-LocalCred $b.Cred $a) } catch { $m=$_.Exception.Message }
+                $ipOf[$a]=$ip
+            }
+            if($ipOf[$a]){ $items2.Add(@{ Box=$b; Call=[string]$ipOf[$a] }) }
+            else { $b.Reachable=$false; $b.Encrypted=$null; $b.Detail="cannot connect: $(Get-FirstLine $m)" }
+            $i++; Update-UiProgress $pg $i
+        }
+        if($items2.Count){
+            $r2=Invoke-RecCheckCalls $items2.ToArray()
+            foreach($it in $items2){
+                $b=$it.Box; $c=[string]$it.Call
+                if($r2.Res.ContainsKey($c)){ Set-RecCheckResult $b $r2.Res[$c] }
+                else { $b.Reachable=$false; $b.Encrypted=$null; $b.Detail="cannot connect: $(if($r2.Err.ContainsKey($c)){ Get-FirstLine $r2.Err[$c] }else{'no answer'})" }
+            }
+        }
     }
     } finally { Clear-DnsPrefetch }
 }
@@ -3060,6 +3141,7 @@ function Set-MsBoxState { param($Box,$R)
 }
 function Update-BoxStates { param([object[]]$Boxes)
     $recs=@()
+    if(@(@($Boxes) | Where-Object { $_.Role -eq 'Management Server' -or $_.Role -eq 'Event Server' }).Count){ Set-UiPhase 'reading the Management Server and the Event Server' -MayFreeze }
     foreach($b in @($Boxes)){
         if($b.Role -eq 'Management Server' -and $b.IsNode){
             # Cluster node: that node's own netsh bindings (local in-process, or over WinRM).
@@ -3091,7 +3173,7 @@ function Update-BoxStates { param([object[]]$Boxes)
             } catch { $b.Reachable=$false; $b.Encrypted=$null; $b.Detail="cannot connect: $(Get-FirstLine $_.Exception.Message)" }
         } else { $recs+=$b }
     }
-    if($recs.Count){ Update-RecorderStates $recs }
+    if($recs.Count){ Set-UiPhase "checking $($recs.Count) recording servers"; Update-RecorderStates $recs }
 }
 function Wait-Ui { param([int]$Seconds)
     $end=(Get-Date).AddSeconds($Seconds)
@@ -4586,6 +4668,31 @@ $script:RegAddrSb = {
     try { $dom = [string](Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).Domain; if($dom){ $fq = ("$env:COMPUTERNAME.$dom").ToLowerInvariant() } } catch {}
     [pscustomobject]@{ Computer=$env:COMPUTERNAME; Fqdn=$fq; HasMs=$hasMs; Address=$addr; Source=$src; EsAddress=$esAddr }
 }
+# Owner 2026-12-09 (430 recorders, three WinRM logins each over the WAN): the recorder state ($script:RecorderStateSb) and
+# the registration address ($script:RegAddrSb) read in ONE call. Both texts come in as arguments (their ToString()) and
+# are rebuilt on the recorder, the way Mrc-Doctor.ps1's collect bundle does it. The result is ONE FLAT object (remoting
+# serialization depth): the state object's properties unchanged, the registration object's prefixed Reg, and
+# StateErr / RegErr = exception text of that part ('' when fine); one part failing never hides the other.
+$script:RecCheckSb = {
+    param([string]$StateText,[string]$RegText)
+    $o = [ordered]@{ Source=''; Ok=$false; Bindings=''; Count=0; Enabled=$null; Hash=''; Stream=$null; Names=@(); Error=''
+                     RegComputer=''; RegFqdn=''; RegHasMs=$false; RegAddress=''; RegSource=''; RegEsAddress=''; StateErr=''; RegErr='' }
+    try {
+        $r = @(& ([scriptblock]::Create($StateText)))
+        $s = if($r.Count){ $r[$r.Count - 1] } else { $null }
+        if($null -eq $s){ throw 'the state check returned nothing' }
+        foreach($n in 'Source','Ok','Bindings','Count','Enabled','Hash','Stream','Error'){ if($s.PSObject.Properties[$n]){ $o[$n] = $s.$n } }
+        if($s.PSObject.Properties['Names']){ $o.Names = @($s.Names | ForEach-Object { [string]$_ }) }
+    } catch { $o.StateErr = [string]$_.Exception.Message; if(-not $o.StateErr){ $o.StateErr = 'the state check failed' } }
+    try {
+        $r = @(& ([scriptblock]::Create($RegText)) $false)
+        $g = if($r.Count){ $r[$r.Count - 1] } else { $null }
+        if($null -eq $g){ throw 'the registration check returned nothing' }
+        $o.RegComputer = [string]$g.Computer; $o.RegFqdn = [string]$g.Fqdn; $o.RegHasMs = [bool]$g.HasMs
+        $o.RegAddress = [string]$g.Address; $o.RegSource = [string]$g.Source; $o.RegEsAddress = [string]$g.EsAddress
+    } catch { $o.RegErr = [string]$_.Exception.Message; if(-not $o.RegErr){ $o.RegErr = 'the registration check failed' } }
+    [pscustomobject]$o
+}
 function Get-UrlHost { param([string]$Url)
     $u = ([string]$Url).Trim(); if(-not $u){ return '' }
     try { if($u -match '^[A-Za-z][A-Za-z0-9+.-]*://'){ return ([uri]$u).Host.ToLowerInvariant() } } catch {}
@@ -4661,11 +4768,17 @@ function Get-RegistrationMismatches { param([object[]]$Boxes)
     $out = [System.Collections.Generic.List[object]]::new()
     $th = Get-TargetMsHost
     if(-not $th){ Write-Log 'Registration check skipped: the management server address is not known.'; return }
+    Set-UiPhase 'checking the registration addresses'
     $tu = try { Get-TargetMsUrl } catch { "http://$th/" }
     $recs = @()
     foreach($b in @($Boxes)){
         if(-not $b.Reachable){ continue }
-        if((Get-BoxKind $b) -eq 'REC'){ $recs += $b; continue }
+        if((Get-BoxKind $b) -eq 'REC'){
+            # 2026-12-09: a recorder read in the latest Update-RecorderStates pass brought its registration address along
+            # (RegRead, $script:RecCheckSb) - no second call. Not read in that pass: the call below, as before.
+            if($b.PSObject.Properties['RegPass'] -and (Test-Path variable:script:RecPass) -and $b.RegPass -eq $script:RecPass){ $f = Get-RegFinding $b $b.RegRead $th $tu; if($f){ [void]$out.Add($f) } }
+            else { $recs += $b }
+            continue }
         try { $f = Get-RegFinding $b (Read-BoxRegistration $b) $th $tu; if($f){ [void]$out.Add($f) } }
         catch { Write-Log "[$($b.Name)] registration address not read: $(Get-FirstLine $_.Exception.Message)" }
     }
@@ -5594,6 +5707,7 @@ function Initialize-Targets { param([string]$ManualList,[bool]$Discover)
     $script:MsBox = New-Box 'Management Server' $env:COMPUTERNAME $env:COMPUTERNAME $script:MsFqdn $script:AdminCred
     $script:EsBox = $null
     if(-not $script:NoEs){ $script:EsBox = New-Box 'Event Server' $script:EsAddr $script:EsAddr $script:EsAddr $script:AdminCred }
+    Set-UiPhase 'checking whether the Management Server is clustered' -MayFreeze
     Initialize-MsCluster
     if($script:NoEs -and -not $script:EsBox){
         # W6: all-in-one. No separate Event Server was given, but if 'Milestone XProtect Event Server' is
@@ -5666,6 +5780,7 @@ function Initialize-Targets { param([string]$ManualList,[bool]$Discover)
     # WinRM to a computer addressed by IP needs it in TrustedHosts - before the first state check.
     $ips=@(@($script:EsBox) + @($script:RecBoxes) | Where-Object { $_ -and (Test-IpAddress $_.Addr) } | ForEach-Object { [string]$_.Addr })
     if($ips.Count){ Ensure-TrustedHosts -Hosts $ips }
+    if($script:EsBox){ Set-UiPhase "checking the Event Server $($script:EsAddr)" -MayFreeze }
     Initialize-EsCluster
     $msTxt = if($script:MsCluster){ "cluster '$($script:MsCluster.Group)' ($(@($script:MsCluster.Nodes).Count) nodes)" } else { "$env:COMPUTERNAME ($($script:MsFqdn))" }
     $esTxt = if($script:EsCluster){ "cluster '$($script:EsCluster.Group)' ($(@($script:EsCluster.Nodes).Count) nodes)" } elseif($script:EsBox){ $script:EsAddr } else { '(none)' }
@@ -6918,6 +7033,7 @@ function Do-Connect {
     try { Read-Inputs } catch { [Windows.Forms.MessageBox]::Show($_.Exception.Message,'Missing information',0,'Warning')|Out-Null; return }
     Set-Busy $true
     try {
+        $script:PhaseLogOn=$true; $script:PhaseName=''
         $script:ConnectStatus.Text='Looking for the recording servers and checking every computer. Please wait...'; [Windows.Forms.Application]::DoEvents()
         $script:ProgressCtl=$script:ConnectStatus   # the recorder loops show their count here (Update-UiProgress)
         $err = Initialize-Targets -ManualList $script:ManualRecBox.Text -Discover $true
@@ -6936,12 +7052,13 @@ function Do-Connect {
         Write-Log "Check failed: $(Format-Err $_)" 'Err'
         $lp = Save-UiLog
         [Windows.Forms.MessageBox]::Show("Could not check the computers:`r`n$(Get-FirstLine $_.Exception.Message)$(if($lp){"`r`n`r`nFull details: click 'Open log' on this page ($lp)."})",'Error',0,'Error')|Out-Null
-    } finally { $script:ProgressCtl=$null; $script:ConnectStatus.Text=''; Set-Busy $false; Show-Page $script:Page }
+    } finally { Set-UiPhase ''; $script:PhaseLogOn=$false; $script:ProgressCtl=$null; $script:ConnectStatus.Text=''; Set-Busy $false; Show-Page $script:Page }
 }
 function Do-Recheck {
     Set-Busy $true
     $before=$script:CheckSummary.Text
     try {
+        $script:PhaseLogOn=$true; $script:PhaseName=''
         # Cluster membership and owners can change between checks: detect again (states are re-read anyway).
         Initialize-MsCluster; Initialize-EsCluster
         $script:ProgressCtl=$script:CheckSummary   # the recorder loops show their count here (Update-UiProgress)
@@ -6950,7 +7067,7 @@ function Do-Recheck {
         Update-ClusterUi
     }
     catch { Write-Log "Check failed: $(Format-Err $_)" 'Err' }
-    finally { $script:ProgressCtl=$null; $script:CheckSummary.Text=$before; Set-Busy $false; Show-Page $script:Page }
+    finally { Set-UiPhase ''; $script:PhaseLogOn=$false; $script:ProgressCtl=$null; $script:CheckSummary.Text=$before; Set-Busy $false; Show-Page $script:Page }
 }
 function Update-ClusterUi {
     $any = [bool]($script:MsCluster -or $script:EsCluster)
@@ -7392,6 +7509,7 @@ if($script:Headless){
         $script:SignerSubjectBox.Text=$RootSubject; $script:RootSubjectForRun=$RootSubject
         try { Read-Inputs } catch { Write-Log "REFUSED: $($_.Exception.Message)" 'Err'; exit 3 }
         $discover = [string]::IsNullOrWhiteSpace($RecTargets) -and ($Action -in 'on','off','status')
+        $script:PhaseLogOn = ($Action -eq 'status'); $script:PhaseName = ''   # the status (check) run logs the phase times too
         $err = Initialize-Targets -ManualList $RecTargets -Discover $discover
         if($err -and $discover){ Write-Log "REFUSED: the recording servers could not be discovered ($err). Pass -RecTargets to list them." 'Err'; exit 3 }
         foreach($l in ((Get-ClusterSummary) -split "`r`n")){ Write-Log $l }
@@ -7411,6 +7529,7 @@ if($script:Headless){
             Write-StateLog 'CURRENT STATE' $all
             # Registration check: reported only (a status run changes nothing).
             foreach($x in @(Get-RegistrationMismatches $all)){ Add-GuidedRow $x.Box 'registration-check' $false (Get-RegFindingText $x) "read from $($x.Source)" }
+            Set-UiPhase ''; $script:PhaseLogOn = $false
             foreach($b in $all){ Add-GuidedRow $b 'status' ([bool]$b.Reachable -and $null -ne $b.Encrypted) "state $(Get-StateText $b)" $b.Detail }
             $allOk = (@($all | Where-Object { -not $_.Reachable -or $null -eq $_.Encrypted }).Count -eq 0)
             Write-Log "OVERALL: $(if($allOk){'every computer reachable'}else{'some computers could not be read'})" $(if($allOk){'Good'}else{'Err'})

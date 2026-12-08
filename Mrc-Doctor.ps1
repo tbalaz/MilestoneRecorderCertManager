@@ -302,6 +302,7 @@ function Get-RecorderConnName { param([string]$HostName,[string]$DomainSuffix)
 }
 function Get-VmsRecorderList { param([string]$Domain,[pscredential]$VmsCred,[string]$MsAddrText)
     if(-not (Get-Module -ListAvailable MilestonePSTools)){ throw 'MilestonePSTools is not installed on this computer, so the recording servers cannot be found automatically. Type them in the "Extra recording servers" box (headless: -RecTargets), or install MilestonePSTools.' }
+    Set-UiPhase 'loading MilestonePSTools' -MayFreeze
     Import-Module MilestonePSTools -ErrorAction Stop
     $typedAddr = ([string]$MsAddrText).Trim(); if($typedAddr -match '<[^>]+>'){ $typedAddr = '' }
     $rawHost = if($typedAddr){ try { ([uri]$typedAddr).Host } catch { $typedAddr } } else { '' }
@@ -327,6 +328,7 @@ function Get-VmsRecorderList { param([string]$Domain,[pscredential]$VmsCred,[str
     foreach($h in $hosts){ & $addc "https://$h" }
     foreach($h in $hosts){ & $addc "http://$h" }
     Write-Log "Logging in to the VMS to find the recording servers (addresses: $($cands -join ', '))..."
+    Set-UiPhase 'logging in to the VMS' -MayFreeze
     $vl = Connect-VmsAny -Urls $cands.ToArray() -Cred $VmsCred -AllowCurrentUser -Purpose 'recorder discovery'
     if(-not $vl.Ok){
         $why = (@($vl.Reasons) | Select-Object -First 8) -join "`r`n  "
@@ -342,6 +344,7 @@ function Get-VmsRecorderList { param([string]$Domain,[pscredential]$VmsCred,[str
     & $addMs $env:COMPUTERNAME
     $found=[System.Collections.Generic.List[object]]::new()
     $seenFqdn=@{}
+    Set-UiPhase 'reading the list of recording servers from the VMS' -MayFreeze
     $recList = @(Get-VmsRecordingServer | Sort-Object Name)
     # Owner 2026-11-09 (400 recording servers took hours): every name lookup of the loop below is done first, all at once.
     Clear-DnsPrefetch
@@ -355,6 +358,7 @@ function Get-VmsRecorderList { param([string]$Domain,[pscredential]$VmsCred,[str
     }
     if($pfNames.Count){
         $pfT0 = Get-Date
+        Set-UiPhase "looking up the names of $($recList.Count) recording servers" -MayFreeze
         Invoke-DnsPrefetch -Names $pfNames.ToArray()
         # the full names DNS gave for the short names: Get-RecorderConnName checks that they resolve
         Invoke-DnsPrefetch -Names @($pfNames | ForEach-Object { $pk=([string]$_).ToLowerInvariant(); if($script:DnsPrefetch.ContainsKey($pk)){ [string]$script:DnsPrefetch[$pk].Host } } | Where-Object { $_ -match '\.' })
@@ -976,6 +980,10 @@ ${function:Ensure-TrustedHosts} = {
         }
     }
 }
+# Set-UiPhase: Mrc-Guided.ps1 shows a status text per phase of step 1 (and logs its time); Initialize-Targets and
+# Get-VmsRecorderList are copied from there verbatim and call it, Doctor has nothing to show - a no-op. Defined via the
+# function: drive for the same reason as Ensure-TrustedHosts above (not a same-named `function` statement of Guided).
+${function:Set-UiPhase} = { param([string]$Text,[switch]$MayFreeze) }
 
 # ===================== DOCTOR: INPUTS / TARGETS =====================
 # Read-DoctorInputs is NOT a verbatim copy of Mrc-Guided.ps1's Read-Inputs (that one also validates the
@@ -1011,6 +1019,7 @@ function Initialize-Targets { param([string]$ManualList,[bool]$Discover)
     $script:MsBox = New-Box 'Management Server' $env:COMPUTERNAME $env:COMPUTERNAME $script:MsFqdn $script:AdminCred
     $script:EsBox = $null
     if(-not $script:NoEs){ $script:EsBox = New-Box 'Event Server' $script:EsAddr $script:EsAddr $script:EsAddr $script:AdminCred }
+    Set-UiPhase 'checking whether the Management Server is clustered' -MayFreeze
     Initialize-MsCluster
     if($script:NoEs -and -not $script:EsBox){
         # W6: all-in-one. No separate Event Server was given, but if 'Milestone XProtect Event Server' is
@@ -1083,6 +1092,7 @@ function Initialize-Targets { param([string]$ManualList,[bool]$Discover)
     # WinRM to a computer addressed by IP needs it in TrustedHosts - before the first state check.
     $ips=@(@($script:EsBox) + @($script:RecBoxes) | Where-Object { $_ -and (Test-IpAddress $_.Addr) } | ForEach-Object { [string]$_.Addr })
     if($ips.Count){ Ensure-TrustedHosts -Hosts $ips }
+    if($script:EsBox){ Set-UiPhase "checking the Event Server $($script:EsAddr)" -MayFreeze }
     Initialize-EsCluster
     $msTxt = if($script:MsCluster){ "cluster '$($script:MsCluster.Group)' ($(@($script:MsCluster.Nodes).Count) nodes)" } else { "$env:COMPUTERNAME ($($script:MsFqdn))" }
     $esTxt = if($script:EsCluster){ "cluster '$($script:EsCluster.Group)' ($(@($script:EsCluster.Nodes).Count) nodes)" } elseif($script:EsBox){ $script:EsAddr } else { '(none)' }
